@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  # once per change: develop (main and the tags only get commits that already ran here)
+  push:
+    branches: [develop]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Eskiu
+        run: |
+          # Straight from the release, as install.sh does (the site can refuse CI runners).
+          mkdir -p $HOME/.eskiu
+          curl -fsSL https://github.com/eskiu-lang/eskiu/releases/latest/download/eskiuc-linux-x86_64.tar.gz | tar -xz -C $HOME/.eskiu
+          echo "$HOME/.eskiu/bin" >> $GITHUB_PATH
+      - name: Tests
+        run: eskiuc test
+      - name: API reference is current
+        run: python3 -I tools/gen_api.py --check
+      - name: The example type-checks
+        run: cd examples/notes && eskiuc fetch && eskiuc src/main.esk --test-typechecker
