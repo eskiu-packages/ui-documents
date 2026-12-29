@@ -1,0 +1,6 @@
+# What an app that depends on this package gets.
+[ios]
+frameworks = ["UniformTypeIdentifiers"]
+
+[macos]
+frameworks = ["UniformTypeIdentifiers"]
