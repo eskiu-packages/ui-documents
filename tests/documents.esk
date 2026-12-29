@@ -1,0 +1,91 @@
+// <documents> with no dialog: what the platform is asked, the answers it gives, and reading a
+// file, with the platform's side as stand-ins.
+import <io>;
+import <mem>;
+import <string>;
+import <bytes>;
+import <fs>;
+import <ui>;
+import <documents>;
+
+int asked;
+string asked_types;
+string asked_name;
+bool asked_many;
+int results;
+DocumentStatus last;
+int files;
+int64 total;
+string first;
+*Documents dialogs;
+
+void check(bool ok, string what) {
+    if (!ok) { printf("FAIL %s\n", what); exit(1); }
+}
+
+void documents_native_open(int id, string types, int multiple) {
+    asked = id; asked_many = multiple == 1;
+    free(asked_types); asked_types = ui_copy(types);
+}
+void documents_native_save(int id, string name, string type, *uint8 data, int length) {
+    asked = id;
+    check(length == 5 && memcmp(data, "a,b\n1", 5) == 0, "the bytes to save");
+    free(asked_name); asked_name = ui_copy(name);
+    free(asked_types); asked_types = ui_copy(type);
+}
+
+void App() {
+    dialogs = use_documents(void(DocumentResult r) {
+        results++;
+        last = r.status; files = r.count; total = 0;
+        for (i in 0..r.count) { total += r.files[i].size; }
+        free(first);
+        first = r.count > 0 ? ui_copy(textf("%s|%s|%s", r.file.path, r.file.name, r.file.type)) : null;
+    });
+}
+
+void say(string words) {
+    ui_event_native("documents", textf("%d %s", asked, words));
+    ui_frame();
+}
+
+int main() {
+    Ui runtime;
+    ui_init(&runtime, void(*uint8 data, int len) { ui_complete(ui.sequence); });
+    ui_mount() { App(); }
+    ui_frame();
+    check(dialogs.open(".pdf, image/*,application/vnd.ms-excel", true) && dialogs.busy, "it opens");
+    check(asked_many && strcmp(asked_types, "pdf,image/*,application/vnd.ms-excel") == 0, "the types");
+    check(!dialogs.open(), "one at a time");
+    ui_event_native("documents", "9999 cancelled"); ui_frame();
+    check(results == 0 && dialogs.busy, "another block's answer");
+    say("ready\x1e/tmp/a b.pdf\x1fa b.pdf\x1fapplication/pdf\x1f12\x1e/tmp/x\x1fx\x1f\x1f30");
+    check(results == 1 && last == DocumentReady && files == 2 && total == 42 && !dialogs.busy, "two files");
+    check(strcmp(first, "/tmp/a b.pdf|a b.pdf|application/pdf") == 0, "the first");
+    say("cancelled");
+    check(results == 1, "nothing open, nothing told");
+    dialogs.open(); say("cancelled");
+    check(results == 2 && last == DocumentCancelled && files == 0 && asked_types[0] == 0 && !asked_many, "closed");
+    dialogs.open(); say("ready");
+    check(last == DocumentFailed, "ready with no file");
+    check(dialogs.save("../x:y.csv", "text/csv", "a,b\n1"), "it saves");
+    check(strcmp(asked_name, "document..-x-y.csv") == 0 && strcmp(asked_types, "text/csv") == 0, "a name is not a path");
+    say("saved\x1e\x1fx.csv\x1ftext/csv\x1f5");
+    check(last == DocumentSaved && strcmp(first, "|x.csv|text/csv") == 0, "saved, with its name");
+    dialogs.save("a.csv", null, "a,b\n1"); say("saved");
+    check(last == DocumentSaved && files == 0 && strcmp(asked_types, "application/octet-stream") == 0, "saved, not told where");
+    dialogs.open();
+    ui_shutdown();
+    string path = "documents-test.bin";
+    fs_write_all(path, (*uint8)"\x01\x00\x02", 3);
+    Bytes bytes;
+    check(document_read(path, &bytes) && bytes.len == 3 && bytes.data[2] == (uint8)2, "document_read");
+    document_forget(path);
+    check(fs_exists(path) == 1, "a computer's file stays");
+    fs_remove(path);
+    check(!document_read(path, &bytes) && bytes.len == 0, "no file");
+    Bytes_free(&bytes);
+    free(first); free(asked_types); free(asked_name);
+    printf("PASS documents\n");
+    return 0;
+}
