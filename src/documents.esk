@@ -1,0 +1,194 @@
+// <documents>: the system's file dialogs for apps on eskiu-packages/ui. An app opens the files a
+// person picks, and saves one where they say, on iOS, Android, the web, macOS, Linux and
+// Windows. No permission is asked: the app only gets what was picked.
+import <string>;
+import <list>;
+import <bytes>;
+import <fs>;
+import <ui>;
+
+// What a dialog ended in: files are ready, one was saved, the person closed it, or it failed.
+enum DocumentStatus { DocumentReady, DocumentSaved, DocumentCancelled, DocumentFailed }
+
+// A picked file. `path` is where the app reads it: the file itself on macOS, Linux and
+// Windows, a copy in the app's temporary files on iOS and Android, and a blob: URL on the web
+// (read it with document_read). `name` is what the person saw, `type` its MIME type
+// ("application/octet-stream" when the system does not know it) and `size` its bytes, -1 when
+// not known.
+struct Document { string path; string name; string type; int64 size; }
+
+// What use_documents' handler gets. With DocumentReady, `files` has `count` files, and `file`
+// is the first. With DocumentSaved, `file.path` and `file.name` say where, when the system
+// tells: not on the web, and only the name on iOS and Android. All borrowed for the handler's
+// call.
+struct DocumentResult { DocumentStatus status = DocumentFailed; Document file; *Document files; int count; }
+
+// The platform's side (native/). The answer comes on the "documents" channel: "ID WORD", and
+// after "ready" or "saved" the files, each "\x1ePATH\x1fNAME\x1fTYPE\x1fSIZE".
+extern void documents_native_open(int id, string types, int multiple);
+extern void documents_native_save(int id, string name, string type, *uint8 data, int length);
+#ifdef __wasm__
+extern int documents_native_size(string path);
+extern void documents_native_read(string path, *uint8 out);
+extern void documents_native_forget(string path);
+#endif
+
+int _documents_last;
+
+// A block's dialogs (use_documents). `busy` while one is open.
+struct Documents { bool busy; fn(DocumentResult)->void on_result; int id; *Signal<int> version; }
+
+void _documents_release(escaping fn(DocumentResult)->void handler) { free_closure(handler); }
+
+void _documents_start(*Documents self) {
+    _documents_last++;
+    self.id = _documents_last;
+    self.busy = true;
+    self.version.set(self.version.value + 1);
+}
+
+// Shows the system's dialog to open a file, or several with `multiple`. `types` is what can be
+// picked, extensions and MIME types separated by commas ("pdf, docx", "image/*, text/csv");
+// null for any file. The dialogs treat it as a filter, not a promise: check what comes. False
+// when this block has a dialog open. Call it from a press: browsers need one.
+bool Documents_open(*Documents self, string types = null, bool multiple = false) {
+    if (self.busy) { return false; }
+    _documents_start(self);
+    String list;
+    for (int i = 0; types != null && types[i] != 0; i++) {
+        // "pdf" and ".pdf" are the same; a MIME type can have dots inside.
+        bool first = list.len == 0 || list.data[list.len - 1] == ',';
+        if (types[i] == ' ' || (types[i] == '.' && first)) { continue; }
+        list.push(types[i]);
+    }
+    documents_native_open(self.id, list.len == 0 ? "" : list.cstr(), multiple ? 1 : 0);
+    list.free();
+    return true;
+}
+
+// Shows the system's dialog to save `length` bytes as a file, with `name` ("report.pdf") as the
+// first proposal and `type` its MIME type. The bytes are copied. A browser downloads it with no
+// dialog of its own, or by its settings. False when this block has a dialog open, and past 2 GB.
+bool Documents_save_bytes(*Documents self, string name, string type, *uint8 data, int64 length) {
+    if (self.busy || length < 0 || length > 0x7fffffff) { return false; }
+    _documents_start(self);
+    // A name is not a path.
+    String clean;
+    // A hidden file shows in no dialog.
+    if (name == null || name[0] == 0 || name[0] == '.') { clean.append("document"); }
+    for (int i = 0; name != null && name[i] != 0; i++) {
+        bool bad = name[i] == '/' || name[i] == '\\' || name[i] == ':' || ((int)name[i] >= 0 && (int)name[i] < 32);
+        clean.push(bad ? '-' : name[i]);
+    }
+    documents_native_save(self.id, clean.cstr(), type == null || type[0] == 0 ? "application/octet-stream" : type, data, (int)length);
+    clean.free();
+    return true;
+}
+
+// As Documents_save_bytes, for text (UTF-8).
+bool Documents_save(*Documents self, string name, string type, string text) {
+    return Documents_save_bytes(self, name, type, (*uint8)text, (int64)strlen(text));
+}
+
+// Cuts `text` at `mark` and returns what follows it, null when it is not there.
+*char _documents_cut(*char text, char mark) {
+    if (text == null) { return null; }
+    for (int i = 0; text[i] != 0; i++) {
+        if (text[i] == mark) { text[i] = (char)0; return &text[i + 1]; }
+    }
+    return null;
+}
+
+int64 _documents_size(string text) {
+    if (text[0] < '0' || text[0] > '9') { return -1; }
+    int64 size = 0;
+    for (int i = 0; text[i] >= '0' && text[i] <= '9'; i++) { size = size * 10 + (text[i] - '0'); }
+    return size;
+}
+
+void _documents_event(*Documents self, string payload) {
+    if (!self.busy) { return; }
+    *char text = (*char)ui_copy(payload);
+    defer free(text);
+    *char word = _documents_cut(text, ' ');
+    if (word == null || atoi((string)text) != self.id) { return; }
+    *char record = _documents_cut(word, '\x1e');
+    List<Document> files;
+    defer files.free();
+    while (record != null) {
+        *char next = _documents_cut(record, '\x1e');
+        *char name = _documents_cut(record, '\x1f');
+        *char type = _documents_cut(name, '\x1f');
+        *char size = _documents_cut(type, '\x1f');
+        if (size != null) {
+            files.push(Document{path: (string)record, name: (string)name,
+                                type: type[0] == 0 ? "application/octet-stream" : (string)type, size: _documents_size((string)size)});
+        }
+        record = next;
+    }
+    self.busy = false;
+    self.version.set(self.version.value + 1);
+    DocumentResult result = DocumentResult{files: files.data, count: files.size};
+    if (files.size > 0) { result.file = files.data[0]; }
+    string said = (string)word;
+    if (strcmp(said, "ready") == 0) { result.status = files.size > 0 ? DocumentReady : DocumentFailed; }
+    else if (strcmp(said, "saved") == 0) { result.status = DocumentSaved; }
+    else if (strcmp(said, "cancelled") == 0) { result.status = DocumentCancelled; }
+    self.on_result(result);
+}
+
+// The system's file dialogs for the block that calls it, which must stay mounted while one is
+// open. `on_result` gets what comes of open and save.
+*Documents use_documents(escaping fn(DocumentResult)->void on_result) {
+    static int tag;
+    *Slot slot = ui_slot(10, &tag);
+    *Documents self = (*Documents)slot.data;
+    if (self == null) {
+        self = alloc<Documents>(1);
+        self.version = signal_new<int>(0);
+        slot.data = self;
+        slot.dispose = void() {
+            _documents_release(self.on_result);
+            self.version.free();
+            free(self);
+        };
+    } else { _documents_release(self.on_result); }
+    self.on_result = on_result;
+    self.version.get();
+    use_native_event("documents", void(string payload) { _documents_event(self, payload); });
+    return self;
+}
+
+// The whole file at a Document's `path` into `out` (its earlier content is dropped). False when
+// it cannot be read. It works on every platform; outside the web, <fs> and anything else that
+// takes a path does too.
+bool document_read(string path, *Bytes out) {
+    out.len = 0;
+#ifdef __wasm__
+    int size = documents_native_size(path);
+    if (size < 0) { return false; }
+    Bytes_reserve(out, size);
+    documents_native_read(path, out.data);
+    out.len = size;
+    return true;
+#else
+    int64 size = 0;
+    *uint8 data = fs_read_all(path, &size);
+    if (data == null) { return false; }
+    Bytes_append_raw(out, data, size);
+    free(data);
+    return true;
+#endif
+}
+
+// Drops the app's copy of a picked file, once it is done with it: the temporary copy on iOS and
+// Android, the bytes the page keeps on the web. On macOS, Linux and Windows `path` is the
+// person's own file, and nothing happens.
+void document_forget(string path) {
+    if (path == null || path[0] == 0) { return; }
+#ifdef __wasm__
+    documents_native_forget(path);
+#else
+    if (ui_platform() == PlatformIos || ui_platform() == PlatformAndroid) { fs_remove(path); }
+#endif
+}
