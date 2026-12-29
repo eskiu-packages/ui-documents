@@ -1,0 +1,35 @@
+// A note that opens and saves text files where the person keeps theirs.
+import <string>;
+import <bytes>;
+import <ui>;
+import <ui/kit>;
+import <documents>;
+
+void Notes() {
+    *StringState text = use_string("");
+    *StringState status = use_string("No file open");
+    *Documents dialogs = use_documents(void(DocumentResult r) {
+        if (r.status == DocumentSaved) { status.set("Saved"); }
+        if (r.status == DocumentFailed) { status.set("The file could not be used"); }
+        if (r.status != DocumentReady) { return; }
+        Bytes bytes;
+        defer Bytes_free(&bytes);
+        if (!document_read(r.file.path, &bytes)) { status.set("The file could not be read"); return; }
+        document_forget(r.file.path);
+        String read;
+        defer read.free();
+        read.append_bytes((string)bytes.data, bytes.len);
+        text.set(read.len == 0 ? "" : read.cstr());
+        status.set(textf("%s, %lld bytes", r.file.name, r.file.size));
+    });
+    Column(Style{padding: 24, gap: 12}) {
+        Text(status.get());
+        TextField(text.get(), "Write here", void(string typed) { text.set(typed); });
+        Button("Open", void() { dialogs.open("txt, md, text/plain"); });
+        Button("Save", void() { dialogs.save("note.txt", "text/plain", text.get()); });
+    }
+}
+
+void ui_app_start(int which) { ui_mount() { Notes(); } }
+
+void ui_app_stop() {}
